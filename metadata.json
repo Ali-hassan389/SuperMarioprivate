@@ -1,0 +1,5 @@
+{
+  "name": "Super Mario Engine",
+  "description": "A 16-bit VGA Mode 13h Super Mario platformer ported from x86 DOS Assembly to React, TypeScript, and HTML5 Canvas.",
+  "requestFramePermissions": []
+}
