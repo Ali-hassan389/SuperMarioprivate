@@ -1,4 +1,4 @@
-// Exact constants from source/include/const.inc and source/gfx/colors.inc
+// Exact constants from source/include/const.inc + extended VGA palette indices for clouds, hills & castle
 
 export const Color = {
   Trans: 0,
@@ -42,6 +42,19 @@ export const Color = {
   PipeLight: 61,
   PipeShadow: 62,
   KoopaYellow: 63,
+
+  // Extended VGA DAC entries (64..74) for pixel-art clouds, hills, bushes & castle
+  CloudShade: 64,
+  SkyTop: 65,
+  SkyHorizon: 66,
+  HillLight: 67,
+  HillMid: 68,
+  HillDark: 69,
+  BushLight: 70,
+  CastleLight: 71,
+  CastleDark: 72,
+  BlockShimmer1: 73,
+  BlockShimmer2: 74,
 } as const;
 
 export const ScreenWidth = 320;
@@ -124,17 +137,17 @@ export const HudHeight = 24;
 export const StartTime = 300;
 export const MAX_CAMERA_X = 640;
 
-// 8.8 Fixed-point physics (signed 16-bit equivalents from const.inc)
+// 8.8 Fixed-point physics (exact values from const.inc)
 export const AccelWalk = 0x0100;
 export const FrictionSpeed = 0x0080;
 export const MaxWalkSpeed = 0x0400;
 export const MaxRunSpeed = 0x0600;
 export const GravityFP = 0x0090;
-export const JumpStartSpeed = -0x0840; // 0xF7C0 signed 16-bit
-export const JumpCutSpeed = -0x0300;   // 0xFD00 signed 16-bit
+export const JumpStartSpeed = -0x0840;
+export const JumpCutSpeed = -0x0300;
 export const MaxFallSpeed = 0x0600;
-export const StompBounceSpeed = -0x0480; // 0xFB80 signed 16-bit
-export const DeathHopSpeed = -0x0500;    // 0xFB00 signed 16-bit
+export const StompBounceSpeed = -0x0480;
+export const DeathHopSpeed = -0x0500;
 export const TimerHz = 30;
 
 export const KoopaWakeFrames = 175;

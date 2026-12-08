@@ -1,4 +1,4 @@
-import { SoundEffects } from './audio';
+import { PCSpeakerAudio } from './audio';
 import {
   AccelWalk,
   Block1X,
@@ -15,6 +15,7 @@ import {
   Brick2Y,
   Brick3X,
   Brick3Y,
+  Color,
   DeathHopSpeed,
   DIR_LEFT,
   DIR_RIGHT,
@@ -23,6 +24,7 @@ import {
   FlagEndY,
   FlagPoleX,
   FlagStartY,
+  FlagTopY,
   FrictionSpeed,
   GameState,
   GravityFP,
@@ -47,6 +49,7 @@ import {
   Pipe2Y,
   PipeSize,
   Pit1End,
+  Pit1Width,
   Pit1X,
   Pit2Width,
   Pit2X,
@@ -78,7 +81,40 @@ import {
   TimerHz,
   WinWalkFrames,
 } from './constants';
-import { RenderCoin, RenderParticle, WorldRenderSnapshot } from './hdRenderer';
+import {
+  drawBiosText,
+  drawBiosTextCentered,
+  drawDecimalSmall,
+  drawText3x5,
+  drawText3x5Center,
+} from './fonts';
+import { VGAFramebuffer } from './framebuffer';
+import {
+  BLOCK_QUESTION_FRAMES,
+  BLOCK_USED_SPRITE,
+  BRICK_SPRITE,
+  BUSH_H,
+  BUSH_SPRITE,
+  BUSH_W,
+  CLOUD_LARGE_H,
+  CLOUD_LARGE_SPRITE,
+  CLOUD_LARGE_W,
+  CLOUD_SMALL_H,
+  CLOUD_SMALL_SPRITE,
+  CLOUD_SMALL_W,
+  COIN_ANIM_FRAMES,
+  drawHeart,
+  drawLifeMario,
+  drawMarioSprite,
+  GOOMBA_SQUISHED_FRAME,
+  GOOMBA_WALK_FRAME,
+  KOOPA_SHELL_SPRITE,
+  KOOPA_WALK_SPRITE,
+  PIPE_NECK_SPRITE,
+  PIPE_SPRITE,
+  SHROOM_SPRITE,
+  STAIR_SPRITE,
+} from './sprites';
 
 export interface InputState {
   left: boolean;
@@ -87,23 +123,9 @@ export interface InputState {
   shift: boolean;
 }
 
-export interface HudSnapshot {
-  state: GameState;
-  score: number;
-  coins: number;
-  lives: number;
-  timeLeft: number;
-  isSuperMario: boolean;
-  muted: boolean;
-  lcPreScore: number;
-  lcSeconds: number;
-  lcBonus: number;
-}
-
 interface Goomba {
   active: number;
   x: number;
-  prevX: number;
   y: number;
   dir: number;
   speed: number;
@@ -116,9 +138,7 @@ interface Koopa {
   active: number;
   dir: number;
   x: number;
-  prevX: number;
   y: number;
-  prevY: number;
   minX: number;
   maxX: number;
   timer: number;
@@ -131,7 +151,6 @@ interface BlockCoin {
   landed: boolean;
   x: number;
   y: number;
-  prevY: number;
   baseY: number;
   velY: number;
   timer: number;
@@ -140,9 +159,19 @@ interface BlockCoin {
 interface ScorePopup {
   x: number;
   y: number;
-  prevY: number;
   value: number;
   frames: number;
+}
+
+interface PixelParticle {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  size: number;
+  color: number;
+  gravity: number;
+  life: number;
 }
 
 const STOMP_TABLE = [100, 200, 400, 500, 800, 1000, 2000, 4000, 5000, 8000];
@@ -178,21 +207,36 @@ const SHROOM_FLOORS: ReadonlyArray<[number, number, number]> = [
   [Pit3X + Pit3Width, 1000, 130],
 ];
 
-function lerp(a: number, b: number, t: number): number {
-  return a + (b - a) * t;
-}
+// Parallax cloud layout (wrapped across 512px sky loop)
+const WORLD_CLOUDS: ReadonlyArray<{ x: number; y: number; large: boolean }> = [
+  { x: 24, y: 34, large: true },
+  { x: 112, y: 48, large: false },
+  { x: 196, y: 30, large: true },
+  { x: 294, y: 46, large: false },
+  { x: 372, y: 36, large: true },
+  { x: 454, y: 52, large: false },
+];
+
+// Parallax rolling hill layout (wrapped across 480px hill loop)
+const WORLD_HILLS: ReadonlyArray<{ x: number; w: number; h: number }> = [
+  { x: 14, w: 72, h: 28 },
+  { x: 140, w: 46, h: 17 },
+  { x: 238, w: 80, h: 32 },
+  { x: 376, w: 54, h: 20 },
+];
+
+// World-space bushes on safe ground spans (y = 146 - BUSH_H = 136)
+const WORLD_BUSHES: ReadonlyArray<number> = [
+  42, 116, 322, 412, 504, 616, 708, 882,
+];
 
 function createKoopaInit(index: number): Koopa {
   if (index === 0) {
-    const x = Pipe1X + 8;
-    const y = Pipe1Y - 16;
     return {
       active: 1,
       dir: 0,
-      x,
-      prevX: x,
-      y,
-      prevY: y,
+      x: Pipe1X + 8,
+      y: Pipe1Y - 16,
       minX: Pipe1X,
       maxX: Pipe1X + PipeSize - 16,
       timer: 0,
@@ -205,9 +249,7 @@ function createKoopaInit(index: number): Koopa {
       active: 1,
       dir: 1,
       x: 412,
-      prevX: 412,
       y: 130,
-      prevY: 130,
       minX: Pipe1X + PipeSize,
       maxX: Pipe2X - 16,
       timer: 0,
@@ -219,9 +261,7 @@ function createKoopaInit(index: number): Koopa {
     active: 1,
     dir: 1,
     x: 700,
-    prevX: 700,
     y: 130,
-    prevY: 130,
     minX: RowMinX,
     maxX: RowMaxX,
     timer: 0,
@@ -231,7 +271,8 @@ function createKoopaInit(index: number): Koopa {
 }
 
 export class SuperMarioEngine {
-  public readonly sfx = new SoundEffects();
+  public readonly fb = new VGAFramebuffer();
+  public readonly sfx = new PCSpeakerAudio();
   public state: GameState = GameState.TITLE;
 
   public readonly input: InputState = {
@@ -241,39 +282,34 @@ export class SuperMarioEngine {
     shift: false,
   };
 
-  private onHudChange?: (hud: HudSnapshot) => void;
+  private onMuteChange?: (muted: boolean) => void;
+
+  // Menu cursor indices
+  private titleSelection = 0; // 0 = START GAME, 1 = EXIT
+  private pauseSelection = 0; // 0 = RESUME, 1 = RESTART, 2 = MAIN MENU
+
+  // Animation & timing counters
+  private animTick = 0;
   private lifeLostFrames = 0;
 
-  // Player state
+  // Player state (exact 8.8 fixed-point assembly physics)
   private marioX = 32;
-  private prevMarioX = 32;
   private marioXFrac = 0;
   private marioYFrac = 0;
   private velX = 0;
   private marioY = 130;
-  private prevMarioY = 130;
   private marioW = TileSize;
   private marioH = TileSize;
   private readonly groundY = 130;
   private isJumping = false;
-  private wasJumping = false;
   private velocityY = 0;
   private isSuperMario = false;
   private marioDir = DIR_RIGHT;
+  private marioWalkTick = 0;
   private invincTimer = 0;
-
-  // Smooth kinematics & juice
-  private runCycle = 0;
-  private prevRunCycle = 0;
-  private squashX = 1;
-  private squashY = 1;
-  private growthGlow = 0;
-  private shakeMag = 0;
-  private dustCooldown = 0;
 
   // Camera
   private cameraX = 0;
-  private prevCameraX = 0;
 
   // Score, lives, coins, time
   private score = 0;
@@ -292,13 +328,11 @@ export class SuperMarioEngine {
   // Death animation
   private deathPending = false;
   private deathY = 0;
-  private prevDeathY = 0;
   private deathFrac = 0;
   private deathVel = 0;
 
   // Win sequence
   private flagY = FlagStartY;
-  private prevFlagY = FlagStartY;
   private flagDown = false;
   private winPhase = 0;
   private winTimer = 0;
@@ -325,9 +359,7 @@ export class SuperMarioEngine {
   // Mushroom
   private shroomActive = 0;
   private shroomX = Block1X;
-  private prevShroomX = Block1X;
   private shroomY = Block1Y;
-  private prevShroomY = Block1Y;
   private shroomTop = Block1Y - 16;
   private shroomVelX = 1;
 
@@ -337,7 +369,6 @@ export class SuperMarioEngine {
     landed: false,
     x: 0,
     y: 0,
-    prevY: 0,
     baseY: 0,
     velY: 0,
     timer: 0,
@@ -348,10 +379,10 @@ export class SuperMarioEngine {
 
   // Enemies
   private goombas: Goomba[] = [
-    { active: 1, x: 200, prevX: 200, y: 130, dir: 1, speed: 1, timer: 0, minX: 16, maxX: 240 },
-    { active: 1, x: 100, prevX: 100, y: 130, dir: 0, speed: 1, timer: 0, minX: 16, maxX: 240 },
-    { active: 1, x: 424, prevX: 424, y: 130, dir: 0, speed: 1, timer: 0, minX: Pipe1X + PipeSize, maxX: Pipe2X - 16 },
-    { active: 1, x: 640, prevX: 640, y: 130, dir: 0, speed: 1, timer: 0, minX: RowMinX, maxX: RowMaxX },
+    { active: 1, x: 200, y: 130, dir: 1, speed: 1, timer: 0, minX: 16, maxX: 240 },
+    { active: 1, x: 100, y: 130, dir: 0, speed: 1, timer: 0, minX: 16, maxX: 240 },
+    { active: 1, x: 424, y: 130, dir: 0, speed: 1, timer: 0, minX: Pipe1X + PipeSize, maxX: Pipe2X - 16 },
+    { active: 1, x: 640, y: 130, dir: 0, speed: 1, timer: 0, minX: RowMinX, maxX: RowMaxX },
   ];
 
   private koopas: Koopa[] = [createKoopaInit(0), createKoopaInit(1), createKoopaInit(2)];
@@ -360,99 +391,156 @@ export class SuperMarioEngine {
   private popups: ScorePopup[] = Array.from({ length: POPUP_COUNT }, () => ({
     x: 0,
     y: 0,
-    prevY: 0,
     value: 0,
     frames: 0,
   }));
 
-  // Visual particles (updated smoothly at 60+ FPS in updateParticles)
-  private particles: RenderParticle[] = [];
+  // Pixel-art debris & dust particles
+  private particles: PixelParticle[] = [];
 
-  constructor(onHudChange?: (hud: HudSnapshot) => void) {
-    this.onHudChange = onHudChange;
+  constructor(onMuteChange?: (muted: boolean) => void) {
+    this.onMuteChange = onMuteChange;
+    this.render();
   }
 
-  public getHudSnapshot(): HudSnapshot {
-    return {
-      state: this.state,
-      score: this.score,
-      coins: this.coins,
-      lives: this.lives,
-      timeLeft: this.timeLeft,
-      isSuperMario: this.isSuperMario,
-      muted: this.sfx.muted,
-      lcPreScore: this.lcPreScore,
-      lcSeconds: this.lcSeconds,
-      lcBonus: this.lcBonus,
-    };
+  public isMuted(): boolean {
+    return this.sfx.muted;
   }
 
-  private emitHud(): void {
-    this.onHudChange?.(this.getHudSnapshot());
+  public toggleMute(): void {
+    this.sfx.muted = !this.sfx.muted;
+    this.onMuteChange?.(this.sfx.muted);
+    if (!this.sfx.muted) {
+      this.sfx.unlock();
+      this.sfx.menuMove();
+    }
   }
 
   // =========================================================================
-  // PUBLIC ACTIONS (WIRED TO KEYBOARD & UI BUTTONS)
+  // DISCRETE KEY HANDLERS (MENUS, PAUSE, RESTART)
   // =========================================================================
+
+  public handleKeyDown(code: string): void {
+    this.sfx.unlock();
+
+    if (code === 'KeyM') {
+      this.toggleMute();
+      return;
+    }
+
+    if (this.state === GameState.TITLE) {
+      if (code === 'ArrowUp' || code === 'KeyW') {
+        if (this.titleSelection !== 0) {
+          this.titleSelection = 0;
+          this.sfx.menuMove();
+        }
+      } else if (code === 'ArrowDown' || code === 'KeyS') {
+        if (this.titleSelection !== 1) {
+          this.titleSelection = 1;
+          this.sfx.menuMove();
+        }
+      } else if (code === 'Enter' || code === 'Space') {
+        this.sfx.menuSelect();
+        if (this.titleSelection === 0) {
+          this.startGame();
+        } else {
+          this.state = GameState.EXIT;
+        }
+      }
+      return;
+    }
+
+    if (this.state === GameState.PLAYING) {
+      if (code === 'KeyP' || code === 'Escape') {
+        this.pauseSelection = 0;
+        this.state = GameState.PAUSED;
+        this.sfx.pause();
+      }
+      return;
+    }
+
+    if (this.state === GameState.PAUSED) {
+      if (code === 'KeyP' || code === 'Escape') {
+        this.state = GameState.PLAYING;
+        this.timeAcc = 0;
+        this.sfx.pause();
+      } else if (code === 'KeyR') {
+        this.sfx.menuSelect();
+        this.startGame();
+      } else if (code === 'ArrowUp' || code === 'KeyW') {
+        this.pauseSelection = (this.pauseSelection + 2) % 3;
+        this.sfx.menuMove();
+      } else if (code === 'ArrowDown' || code === 'KeyS') {
+        this.pauseSelection = (this.pauseSelection + 1) % 3;
+        this.sfx.menuMove();
+      } else if (code === 'Enter' || code === 'Space') {
+        this.sfx.menuSelect();
+        if (this.pauseSelection === 0) {
+          this.state = GameState.PLAYING;
+          this.timeAcc = 0;
+        } else if (this.pauseSelection === 1) {
+          this.startGame();
+        } else {
+          this.returnToTitle();
+        }
+      }
+      return;
+    }
+
+    if (this.state === GameState.LIFELOST) {
+      if (code === 'Enter' || code === 'Space') {
+        this.lifeLostFrames = 0;
+      }
+      return;
+    }
+
+    if (
+      this.state === GameState.COMPLETE ||
+      this.state === GameState.GAMEOVER ||
+      this.state === GameState.EXIT
+    ) {
+      if (code === 'Enter' || code === 'Space' || code === 'KeyR') {
+        this.sfx.menuSelect();
+        this.startGame();
+      } else if (code === 'Escape') {
+        this.sfx.menuMove();
+        this.returnToTitle();
+      }
+    }
+  }
 
   public startGame(): void {
     this.sfx.unlock();
     this.newGameInit();
     this.state = GameState.PLAYING;
     this.input.jump = false;
-    this.emitHud();
-  }
-
-  public togglePause(): void {
-    if (this.state === GameState.PLAYING) {
-      this.state = GameState.PAUSED;
-      this.sfx.pause();
-      this.emitHud();
-    } else if (this.state === GameState.PAUSED) {
-      this.state = GameState.PLAYING;
-      this.timeAcc = 0;
-      this.sfx.pause();
-      this.emitHud();
-    }
-  }
-
-  public restartGame(): void {
-    this.sfx.unlock();
-    this.newGameInit();
-    this.state = GameState.PLAYING;
-    this.emitHud();
   }
 
   public returnToTitle(): void {
     this.newGameInit();
+    this.titleSelection = 0;
     this.state = GameState.TITLE;
-    this.emitHud();
-  }
-
-  public toggleMute(): void {
-    this.sfx.muted = !this.sfx.muted;
-    this.emitHud();
   }
 
   // =========================================================================
-  // FIXED-TIMESTEP 30 HZ SIMULATION + SMOOTH VISUAL UPDATE
+  // 30 HZ SIMULATION TICK
   // =========================================================================
 
   public tick(): void {
-    // Capture previous positions for smooth 60/120fps interpolation
-    this.capturePrevState();
+    this.animTick++;
 
-    // Decay block bump animations & visual squash/stretch/shake
+    // Decay block bump animations
     for (const key of Object.keys(this.blockBumpTimer)) {
       this.blockBumpTimer[key]--;
       if (this.blockBumpTimer[key] <= 0) {
         delete this.blockBumpTimer[key];
       }
     }
-    this.squashX += (1 - this.squashX) * 0.35;
-    this.squashY += (1 - this.squashY) * 0.35;
-    this.growthGlow = Math.max(0, this.growthGlow - 0.05);
-    this.shakeMag = Math.max(0, this.shakeMag * 0.72 - 0.15);
+
+    // Update pixel particles
+    if (this.state !== GameState.PAUSED) {
+      this.updateParticles();
+    }
 
     switch (this.state) {
       case GameState.PLAYING:
@@ -470,240 +558,9 @@ export class SuperMarioEngine {
       default:
         break;
     }
+
+    this.render();
   }
-
-  /** Called every display frame (60-144Hz) for ultra-fluid particles */
-  public updateVisualEffects(dtSec: number): void {
-    if (this.state === GameState.PAUSED) return;
-    for (let i = this.particles.length - 1; i >= 0; i--) {
-      const p = this.particles[i];
-      p.life -= dtSec;
-      if (p.life <= 0) {
-        this.particles.splice(i, 1);
-        continue;
-      }
-      p.x += p.vx * dtSec;
-      p.y += p.vy * dtSec;
-      if (p.kind === 'brick') {
-        p.vy += 320 * dtSec;
-      } else if (p.kind === 'dust') {
-        p.vx *= 0.94;
-        p.vy -= 14 * dtSec;
-      }
-      p.angle += p.spin * dtSec;
-    }
-  }
-
-  public getRenderSnapshot(alpha: number, timeSec: number): WorldRenderSnapshot {
-    const t = this.state === GameState.PAUSED ? 1 : Math.max(0, Math.min(1, alpha));
-    const camX = lerp(this.prevCameraX, this.cameraX, t);
-
-    const isDying = this.state === GameState.DYING;
-    const mX = lerp(this.prevMarioX, this.marioX, t);
-    const mY = isDying
-      ? lerp(this.prevDeathY, this.deathY, t)
-      : lerp(this.prevMarioY, this.marioY, t);
-
-    const bumps: Record<string, number> = {};
-    for (const [key, rem] of Object.entries(this.blockBumpTimer)) {
-      const prog = 1 - rem / 7;
-      bumps[key] = Math.sin(prog * Math.PI) * 14;
-    }
-
-    const coins: RenderCoin[] = [];
-    for (const c of this.blockCoins) {
-      if (c.active) {
-        coins.push({ x: c.x, y: lerp(c.prevY, c.y, t) });
-      }
-    }
-    for (let i = 0; i < STATIC_COINS.length; i++) {
-      if (!this.coin2Got[i]) {
-        coins.push({ x: STATIC_COINS[i][0], y: STATIC_COINS[i][1] });
-      }
-    }
-
-    const shakeX = this.shakeMag > 0.2 ? (Math.random() - 0.5) * 2 * this.shakeMag : 0;
-    const shakeY = this.shakeMag > 0.2 ? (Math.random() - 0.5) * 2 * this.shakeMag : 0;
-
-    return {
-      timeSec,
-      cameraX: camX,
-      shakeX,
-      shakeY,
-      mario: {
-        visible: this.winPhase !== 3 && mY <= ScreenHeight + 24,
-        x: mX,
-        y: mY,
-        h: this.marioH,
-        dir: this.marioDir,
-        isSuper: this.isSuperMario,
-        isJumping: this.isJumping || isDying,
-        isDying,
-        onFlag: this.winPhase === 1,
-        velX: this.velX,
-        velY: this.velocityY,
-        runCycle: lerp(this.prevRunCycle, this.runCycle, t),
-        squashX: this.squashX,
-        squashY: this.squashY,
-        invincTimer: this.invincTimer,
-        growthGlow: this.growthGlow,
-      },
-      blocks: {
-        block1Hit: this.block1Hit,
-        block2Hit: this.block2Hit,
-        block3Hit: this.block3Hit,
-        block4Hit: this.block4Hit,
-        brick1Hit: this.brick1Hit,
-        brick2Hit: this.brick2Hit,
-        brick3Hit: this.brick3Hit,
-        islandBrick1Hit: this.islandBrick1Hit,
-        islandBrick2Hit: this.islandBrick2Hit,
-        islandBlockHit: this.islandBlockHit,
-        rowB1Hit: this.rowB1Hit,
-        rowB2Hit: this.rowB2Hit,
-        rowB3Hit: this.rowB3Hit,
-        rowB4Hit: this.rowB4Hit,
-        rowLHit: this.rowLHit,
-        bumps,
-      },
-      shroom: {
-        active: this.shroomActive,
-        x: lerp(this.prevShroomX, this.shroomX, t),
-        y: lerp(this.prevShroomY, this.shroomY, t),
-      },
-      coins,
-      goombas: this.goombas.map((g) => ({
-        active: g.active,
-        x: lerp(g.prevX, g.x, t),
-        y: g.y,
-        dir: g.dir,
-        timer: g.timer,
-      })),
-      koopas: this.koopas.map((k) => ({
-        active: k.active,
-        x: lerp(k.prevX, k.x, t),
-        y: lerp(k.prevY, k.y, t),
-        dir: k.dir,
-      })),
-      flagY: lerp(this.prevFlagY, this.flagY, t),
-      popups: this.popups
-        .filter((p) => p.frames > 0)
-        .map((p) => ({
-          x: p.x,
-          y: lerp(p.prevY, p.y, t),
-          value: p.value,
-          progress: 1 - p.frames / PopupFrames,
-        })),
-      particles: this.particles,
-    };
-  }
-
-  private capturePrevState(): void {
-    this.prevCameraX = this.cameraX;
-    this.prevMarioX = this.marioX;
-    this.prevMarioY = this.marioY;
-    this.prevDeathY = this.deathY;
-    this.prevRunCycle = this.runCycle;
-    this.prevFlagY = this.flagY;
-    this.prevShroomX = this.shroomX;
-    this.prevShroomY = this.shroomY;
-    for (const c of this.blockCoins) c.prevY = c.y;
-    for (const g of this.goombas) g.prevX = g.x;
-    for (const k of this.koopas) {
-      k.prevX = k.x;
-      k.prevY = k.y;
-    }
-    for (const p of this.popups) p.prevY = p.y;
-  }
-
-  // =========================================================================
-  // PARTICLE SPAWNERS
-  // =========================================================================
-
-  private spawnDust(worldX: number, worldY: number, count = 3): void {
-    for (let i = 0; i < count; i++) {
-      this.particles.push({
-        kind: 'dust',
-        x: worldX + (Math.random() - 0.5) * 8,
-        y: worldY - Math.random() * 3,
-        vx: (Math.random() - 0.5) * 28,
-        vy: -8 - Math.random() * 14,
-        size: 10 + Math.random() * 8,
-        life: 0.28 + Math.random() * 0.16,
-        maxLife: 0.44,
-        angle: 0,
-        spin: 0,
-        color: '#f5ebd6',
-      });
-    }
-  }
-
-  private spawnSparkles(worldX: number, worldY: number, count = 7, color = '#fde047'): void {
-    for (let i = 0; i < count; i++) {
-      const a = (Math.PI * 2 * i) / count + Math.random() * 0.4;
-      const spd = 24 + Math.random() * 44;
-      this.particles.push({
-        kind: 'sparkle',
-        x: worldX,
-        y: worldY,
-        vx: Math.cos(a) * spd,
-        vy: Math.sin(a) * spd - 12,
-        size: 11 + Math.random() * 7,
-        life: 0.32 + Math.random() * 0.18,
-        maxLife: 0.5,
-        angle: Math.random() * Math.PI,
-        spin: (Math.random() - 0.5) * 8,
-        color,
-      });
-    }
-  }
-
-  private spawnBrickShatter(worldX: number, worldY: number): void {
-    const velocities: Array<[number, number]> = [
-      [-48, -110],
-      [48, -110],
-      [-32, -72],
-      [32, -72],
-    ];
-    for (const [vx, vy] of velocities) {
-      this.particles.push({
-        kind: 'brick',
-        x: worldX + 8 + (vx > 0 ? 3 : -3),
-        y: worldY + 8,
-        vx,
-        vy,
-        size: 18,
-        life: 0.65,
-        maxLife: 0.65,
-        angle: Math.random() * Math.PI,
-        spin: vx > 0 ? 11 : -11,
-        color: '#c85a2b',
-      });
-    }
-    this.shakeMag = 4.5;
-  }
-
-  private spawnStompRing(worldX: number, worldY: number): void {
-    this.particles.push({
-      kind: 'ring',
-      x: worldX + 8,
-      y: worldY + 10,
-      vx: 0,
-      vy: 0,
-      size: 28,
-      life: 0.24,
-      maxLife: 0.24,
-      angle: 0,
-      spin: 0,
-      color: '#fffbeb',
-    });
-    this.spawnSparkles(worldX + 8, worldY + 8, 5, '#fef08a');
-    this.shakeMag = 3;
-  }
-
-  // =========================================================================
-  // GAMEPLAY TICK HANDLERS
-  // =========================================================================
 
   private tickPlaying(): void {
     this.playFrame();
@@ -713,7 +570,6 @@ export class SuperMarioEngine {
     }
     if (this.flagDown) {
       this.state = GameState.WIN;
-      this.emitHud();
     }
   }
 
@@ -726,7 +582,6 @@ export class SuperMarioEngine {
       this.awardTimeBonus(this.lcSeconds);
       this.lcBonus = this.lcSeconds * 50;
       this.state = GameState.COMPLETE;
-      this.emitHud();
     }
   }
 
@@ -739,11 +594,9 @@ export class SuperMarioEngine {
     }
     this.invincTimer = 0;
     this.deathY = this.marioY;
-    this.prevDeathY = this.marioY;
     this.deathFrac = 0;
     this.deathVel = DeathHopSpeed;
     this.state = GameState.DYING;
-    this.emitHud();
   }
 
   private tickDying(): void {
@@ -763,14 +616,12 @@ export class SuperMarioEngine {
     if (this.lives === 0) {
       this.state = GameState.GAMEOVER;
       this.sfx.gameOver();
-      this.emitHud();
     } else {
       if (this.timeLeft === 0) {
         this.timeLeft = StartTime;
       }
       this.lifeLostFrames = 54;
       this.state = GameState.LIFELOST;
-      this.emitHud();
     }
   }
 
@@ -779,7 +630,6 @@ export class SuperMarioEngine {
     if (this.lifeLostFrames <= 0) {
       this.resetLevelState();
       this.state = GameState.PLAYING;
-      this.emitHud();
     }
   }
 
@@ -829,7 +679,6 @@ export class SuperMarioEngine {
   private resetOneGoomba(g: Goomba, initX: number, initDir: number): void {
     if (g.active === 1 && g.y === 130) {
       g.x = initX;
-      g.prevX = initX;
       g.dir = initDir;
     } else {
       g.active = 0;
@@ -847,27 +696,20 @@ export class SuperMarioEngine {
 
   private resetLevelState(): void {
     this.marioX = 32;
-    this.prevMarioX = 32;
     this.marioXFrac = 0;
     this.marioYFrac = 0;
     this.velX = 0;
     this.winPhase = 0;
     this.marioY = 130;
-    this.prevMarioY = 130;
     this.marioH = TileSize;
     this.velocityY = 0;
     this.isJumping = false;
-    this.wasJumping = false;
     this.isSuperMario = false;
     this.invincTimer = 0;
+    this.marioWalkTick = 0;
     this.cameraX = 0;
-    this.prevCameraX = 0;
-    this.squashX = 1;
-    this.squashY = 1;
-    this.growthGlow = 0;
-    this.shakeMag = 0;
-    this.runCycle = 0;
-    this.prevRunCycle = 0;
+    this.particles = [];
+    this.blockBumpTimer = {};
 
     this.resetOneGoomba(this.goombas[0], 200, 1);
     this.resetOneGoomba(this.goombas[1], 100, 0);
@@ -880,7 +722,6 @@ export class SuperMarioEngine {
 
     this.flagDown = false;
     this.flagY = FlagStartY;
-    this.prevFlagY = FlagStartY;
     this.stompChain = 0;
     for (const p of this.popups) p.frames = 0;
     this.deathPending = false;
@@ -889,23 +730,90 @@ export class SuperMarioEngine {
   }
 
   // =========================================================================
+  // PIXEL PARTICLES (BRICK DEBRIS & DUST)
+  // =========================================================================
+
+  private spawnDust(worldX: number, worldY: number, count = 3): void {
+    for (let i = 0; i < count; i++) {
+      this.particles.push({
+        x: worldX + (Math.random() - 0.5) * 6,
+        y: worldY - 2,
+        vx: (Math.random() - 0.5) * 1.4,
+        vy: -0.4 - Math.random() * 0.7,
+        size: 2,
+        color: i % 2 === 0 ? Color.White : Color.CloudShade,
+        gravity: 0.04,
+        life: 8 + Math.floor(Math.random() * 5),
+      });
+    }
+  }
+
+  private spawnBrickShatter(worldX: number, worldY: number): void {
+    const chunks: ReadonlyArray<[number, number]> = [
+      [-2.1, -4.6],
+      [2.1, -4.6],
+      [-1.4, -3.0],
+      [1.4, -3.0],
+    ];
+    for (let i = 0; i < chunks.length; i++) {
+      const [vx, vy] = chunks[i];
+      this.particles.push({
+        x: worldX + (vx > 0 ? 9 : 3),
+        y: worldY + (i < 2 ? 3 : 9),
+        vx,
+        vy,
+        size: 4,
+        color: i % 2 === 0 ? Color.BlockOrange : Color.BrickHighlight,
+        gravity: 0.38,
+        life: 26,
+      });
+    }
+  }
+
+  private spawnSparkles(worldX: number, worldY: number, color: number): void {
+    const dirs: ReadonlyArray<[number, number]> = [
+      [-1.5, -1.6],
+      [1.5, -1.6],
+      [-0.8, -2.4],
+      [0.8, -2.4],
+    ];
+    for (const [vx, vy] of dirs) {
+      this.particles.push({
+        x: worldX + 7,
+        y: worldY + 4,
+        vx,
+        vy,
+        size: 2,
+        color,
+        gravity: 0.12,
+        life: 10,
+      });
+    }
+  }
+
+  private updateParticles(): void {
+    for (let i = this.particles.length - 1; i >= 0; i--) {
+      const p = this.particles[i];
+      p.life--;
+      if (p.life <= 0) {
+        this.particles.splice(i, 1);
+        continue;
+      }
+      p.x += p.vx;
+      p.y += p.vy;
+      p.vy += p.gravity;
+    }
+  }
+
+  // =========================================================================
   // GAMEPLAY FRAME STEP
   // =========================================================================
 
   private playFrame(): void {
-    this.wasJumping = this.isJumping;
     this.checkInput();
     this.applyPhysics();
     this.updateCamera();
 
-    // Landing squash & dust puff
-    if (this.wasJumping && !this.isJumping && !this.deathPending) {
-      this.squashX = 1.18;
-      this.squashY = 0.84;
-      this.spawnDust(this.marioX + 8, this.marioY + this.marioH, 4);
-    }
-
-    // Flag animation
     if (this.flagDown && this.flagY < FlagEndY) {
       this.flagY += 2;
     }
@@ -926,9 +834,6 @@ export class SuperMarioEngine {
     if (this.input.jump && !this.isJumping) {
       this.isJumping = true;
       this.velocityY = JumpStartSpeed;
-      this.squashX = 0.84;
-      this.squashY = 1.18;
-      this.spawnDust(this.marioX + 8, this.marioY + this.marioH, 4);
       this.sfx.jump(this.isSuperMario);
     }
     this.updateHorizontal();
@@ -937,7 +842,6 @@ export class SuperMarioEngine {
   private updateHorizontal(): void {
     const maxSpeed = this.input.shift ? MaxRunSpeed : MaxWalkSpeed;
     let vx = this.velX;
-    let skidding = false;
 
     if (this.input.left === this.input.right) {
       if (vx > 0) vx = Math.max(0, vx - FrictionSpeed);
@@ -946,7 +850,6 @@ export class SuperMarioEngine {
       this.marioDir = DIR_LEFT;
       if (vx > 0) {
         vx -= AccelWalk;
-        skidding = true;
       }
       vx -= AccelWalk;
       if (vx < -maxSpeed) vx = -maxSpeed;
@@ -954,7 +857,6 @@ export class SuperMarioEngine {
       this.marioDir = DIR_RIGHT;
       if (vx < 0) {
         vx += AccelWalk;
-        skidding = true;
       }
       vx += AccelWalk;
       if (vx > maxSpeed) vx = maxSpeed;
@@ -963,13 +865,9 @@ export class SuperMarioEngine {
     this.velX = vx;
 
     if (!this.isJumping && Math.abs(vx) > 0) {
-      this.runCycle += Math.abs(vx) / 0x0520;
-      if (this.dustCooldown > 0) {
-        this.dustCooldown--;
-      } else if (skidding || Math.abs(vx) >= MaxRunSpeed * 0.85) {
-        this.spawnDust(this.marioX + (vx > 0 ? 2 : 14), this.marioY + this.marioH, skidding ? 2 : 1);
-        this.dustCooldown = skidding ? 3 : 6;
-      }
+      this.marioWalkTick++;
+    } else if (vx === 0) {
+      this.marioWalkTick = 0;
     }
 
     const sum = this.marioXFrac + this.velX;
@@ -1051,7 +949,15 @@ export class SuperMarioEngine {
   }
 
   private triggerBlockBump(key: string): void {
-    this.blockBumpTimer[key] = 7;
+    this.blockBumpTimer[key] = 5;
+  }
+
+  private getBlockBumpOffset(key: string): number {
+    const rem = this.blockBumpTimer[key];
+    if (!rem) return 0;
+    if (rem === 3) return -3;
+    if (rem === 4 || rem === 2) return -2;
+    return -1;
   }
 
   private checkHeadBumps(): void {
@@ -1060,11 +966,9 @@ export class SuperMarioEngine {
       if (!this.block1Hit) {
         this.block1Hit = true;
         this.spawnShroomAt(Block1X, Block1Y);
-        this.spawnSparkles(Block1X + 8, Block1Y, 5, '#fef08a');
-        this.sfx.blockBump();
-      } else {
-        this.sfx.blockBump();
+        this.spawnSparkles(Block1X, Block1Y - 4, Color.Yellow);
       }
+      this.sfx.blockBump();
     }
     if (this.checkBumpTarget(Block2X, Block2Y)) {
       this.triggerBlockBump('block2');
@@ -1140,7 +1044,7 @@ export class SuperMarioEngine {
       if (!this.islandBlockHit) {
         this.islandBlockHit = true;
         this.spawnShroomAt(IslandBlock1X, IslandFloatY);
-        this.spawnSparkles(IslandBlock1X + 8, IslandFloatY, 5, '#fef08a');
+        this.spawnSparkles(IslandBlock1X, IslandFloatY - 4, Color.Yellow);
       }
       this.sfx.blockBump();
     }
@@ -1295,20 +1199,26 @@ export class SuperMarioEngine {
     this.flagDown = true;
     this.flagScore();
     this.marioX = FlagPoleX + 2 - this.marioW;
+    this.marioDir = DIR_RIGHT;
+    this.isJumping = false;
     this.velocityY = 0;
     this.velX = 0;
+    this.marioWalkTick = 0;
     this.winPhase = 1;
-    this.spawnSparkles(FlagPoleX, this.marioY + 8, 12, '#fde047');
+    this.spawnSparkles(FlagPoleX - 4, this.marioY, Color.Yellow);
     this.sfx.flagpole();
   }
 
   private winSequence(): void {
     this.stompGrace = 2;
     this.velX = 0;
+    this.isJumping = false;
     if (this.winPhase === 1) {
       if (this.marioY + this.marioH >= FlagBaseY) {
         this.marioY = 146 - this.marioH;
         this.marioX = FlagPoleX + 2;
+        this.marioDir = DIR_RIGHT;
+        this.marioWalkTick = 0;
         this.winPhase = 2;
         this.winTimer = 0;
       } else {
@@ -1319,7 +1229,7 @@ export class SuperMarioEngine {
     if (this.winPhase === 2) {
       this.marioDir = DIR_RIGHT;
       this.marioX += 1;
-      this.runCycle += 0.35;
+      this.marioWalkTick++;
       this.winTimer++;
       if (this.winTimer >= WinWalkFrames) {
         this.winPhase = 3;
@@ -1352,7 +1262,6 @@ export class SuperMarioEngine {
 
   private addScore(points: number): void {
     this.score = Math.min(999_999, this.score + points);
-    this.emitHud();
   }
 
   private scoreEvent(points: number, worldX: number, y: number): void {
@@ -1361,7 +1270,6 @@ export class SuperMarioEngine {
       if (p.frames === 0) {
         p.x = worldX;
         p.y = y;
-        p.prevY = y;
         p.value = points;
         p.frames = PopupFrames;
         break;
@@ -1381,10 +1289,7 @@ export class SuperMarioEngine {
   }
 
   private addLife(): void {
-    if (this.lives < 99) {
-      this.lives++;
-      this.emitHud();
-    }
+    if (this.lives < 99) this.lives++;
   }
 
   private addCoin(): void {
@@ -1393,20 +1298,18 @@ export class SuperMarioEngine {
       this.coins = 0;
       this.addLife();
     }
-    this.emitHud();
   }
 
   private awardCoin(worldX: number, y: number): void {
     this.scoreEvent(200, worldX, y - 16);
     this.addCoin();
-    this.spawnSparkles(worldX + 8, y - 8, 7, '#fde047');
+    this.spawnSparkles(worldX, y - 12, Color.CoinCream);
     this.sfx.coin();
   }
 
   private awardMushroom(): void {
     this.scoreEvent(1000, this.marioX, this.marioY - 12);
-    this.spawnSparkles(this.marioX + 8, this.marioY + 8, 12, '#fb923c');
-    this.growthGlow = 1;
+    this.spawnSparkles(this.marioX, this.marioY, Color.Yellow);
     this.sfx.powerup();
   }
 
@@ -1449,7 +1352,6 @@ export class SuperMarioEngine {
     slot.x = bx;
     slot.baseY = by;
     slot.y = by - 4;
-    slot.prevY = by - 4;
     slot.velY = -6;
     slot.timer = 0;
   }
@@ -1502,9 +1404,7 @@ export class SuperMarioEngine {
     if (this.shroomActive !== 0) return;
     this.shroomActive = 1;
     this.shroomX = bx;
-    this.prevShroomX = bx;
     this.shroomY = by;
-    this.prevShroomY = by;
     this.shroomTop = by - 16;
     this.shroomVelX = 1;
   }
@@ -1570,10 +1470,6 @@ export class SuperMarioEngine {
         this.isSuperMario = true;
         this.marioH = 32;
         this.marioY -= 16;
-        this.prevMarioY = this.marioY;
-        this.squashX = 0.85;
-        this.squashY = 1.2;
-        this.emitHud();
       }
     }
   }
@@ -1637,20 +1533,15 @@ export class SuperMarioEngine {
           this.velocityY = StompBounceSpeed;
           g.active = 2;
           g.timer = 0;
-          this.squashX = 1.2;
-          this.squashY = 0.82;
-          this.spawnStompRing(g.x, g.y);
+          this.spawnSparkles(g.x, g.y + 4, Color.White);
           this.sfx.stomp();
         } else if (this.invincTimer === 0 && this.stompGrace === 0) {
           if (this.isSuperMario) {
             this.isSuperMario = false;
             this.marioH = 16;
             this.marioY += 16;
-            this.prevMarioY = this.marioY;
             this.invincTimer = 60;
-            this.shakeMag = 5;
             this.sfx.shrink();
-            this.emitHud();
           } else {
             this.deathPending = true;
           }
@@ -1776,7 +1667,7 @@ export class SuperMarioEngine {
     if (isStomp) {
       this.velocityY = StompBounceSpeed;
       this.stompScore(k.x, k.y);
-      this.spawnStompRing(k.x, k.y);
+      this.spawnSparkles(k.x, k.y + 4, Color.White);
       this.sfx.stomp();
       if (k.active === 1) {
         k.active = 2;
@@ -1794,7 +1685,7 @@ export class SuperMarioEngine {
       k.timer = 0;
       k.grace = KoopaGraceFrames;
       k.dir = this.marioX < k.x ? 0 : 1;
-      this.spawnDust(k.x + 8, k.y + 14, 4);
+      this.spawnDust(k.x + 8, k.y + 14, 3);
       this.sfx.kick();
       return;
     }
@@ -1805,11 +1696,8 @@ export class SuperMarioEngine {
       this.isSuperMario = false;
       this.marioH = 16;
       this.marioY += 16;
-      this.prevMarioY = this.marioY;
       this.invincTimer = 60;
-      this.shakeMag = 5;
       this.sfx.shrink();
-      this.emitHud();
     } else {
       this.deathPending = true;
     }
@@ -1821,7 +1709,7 @@ export class SuperMarioEngine {
       if (g.x + 16 >= k.x && g.x <= k.x + 16 && g.y + 16 > k.y && g.y < k.y + 16) {
         g.active = 0;
         this.scoreEvent(500, g.x, g.y);
-        this.spawnStompRing(g.x, g.y);
+        this.spawnSparkles(g.x, g.y + 4, Color.White);
         this.sfx.stomp();
       }
     }
@@ -1834,11 +1722,615 @@ export class SuperMarioEngine {
       this.timeAcc -= TimerHz;
       if (this.timeLeft > 0) {
         this.timeLeft--;
-        this.emitHud();
         if (this.timeLeft === 0) {
           this.deathPending = true;
         }
       }
     }
+  }
+
+  // =========================================================================
+  // AUTHENTIC 320x200 VGA MODE 13H RENDERING
+  // =========================================================================
+
+  public render(): void {
+    switch (this.state) {
+      case GameState.TITLE:
+        this.renderTitleScreen();
+        break;
+      case GameState.PLAYING:
+      case GameState.WIN:
+        this.renderGameplay(false);
+        break;
+      case GameState.DYING:
+        this.renderGameplay(true);
+        break;
+      case GameState.PAUSED:
+        this.renderGameplay(false);
+        this.renderPauseOverlay();
+        break;
+      case GameState.LIFELOST:
+        this.renderLifeLostScreen();
+        break;
+      case GameState.COMPLETE:
+        this.renderCompleteScreen();
+        break;
+      case GameState.GAMEOVER:
+        this.renderGameOverScreen();
+        break;
+      case GameState.EXIT:
+        this.renderExitScreen();
+        break;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // TITLE SCREEN (source/ui/start.asm + drifting VGA pixel clouds & hill)
+  // -------------------------------------------------------------------------
+
+  private renderTitleScreen(): void {
+    const fb = this.fb;
+
+    // 1. Brick border around outer 16px margin (drawn after sky so clouds clip cleanly!)
+    // Inner sky (16, 16, 288, 136) with layered sky bands
+    fb.fillRect(16, 16, 288, 34, Color.SkyTop);
+    fb.fillRect(16, 50, 288, 66, Color.Sky);
+    fb.fillRect(16, 116, 288, 36, Color.SkyHorizon);
+
+    // Subtle parallax pixel hills inside title sky
+    this.drawPixelHill(56, 152, 68, 26);
+    this.drawPixelHill(216, 152, 54, 18);
+
+    // Drifting pixel-art clouds across title sky (outer brick border clips cleanly over edges)
+    const drift = Math.floor(this.animTick * 0.25);
+    const titleClouds: ReadonlyArray<{ x: number; y: number; large: boolean }> = [
+      { x: 24, y: 26, large: false },
+      { x: 144, y: 58, large: true },
+      { x: 248, y: 32, large: true },
+      { x: 80, y: 88, large: false },
+    ];
+    for (const cl of titleClouds) {
+      const span = 320;
+      const sx = (((cl.x - drift) % span) + span) % span - 16;
+      if (cl.large) {
+        fb.drawBitmapSprite(CLOUD_LARGE_SPRITE, sx, cl.y, CLOUD_LARGE_W, CLOUD_LARGE_H, Color.Trans);
+      } else {
+        fb.drawBitmapSprite(CLOUD_SMALL_SPRITE, sx, cl.y, CLOUD_SMALL_W, CLOUD_SMALL_H, Color.Trans);
+      }
+    }
+
+    // Meadow bushes behind Mario & Goomba
+    fb.drawBitmapSprite(BUSH_SPRITE, 54, 142, BUSH_W, BUSH_H, Color.Trans);
+    fb.drawBitmapSprite(BUSH_SPRITE, 240, 142, BUSH_W, BUSH_H, Color.Trans);
+
+    // Grass & dirt ground inside title frame
+    fb.fillRect(16, 152, 288, 4, Color.TGrass);
+    fb.fillRect(16, 156, 288, 28, Color.TDirt);
+    for (let x = 24; x < 300; x += 20) {
+      fb.fillRect(x, 162, 3, 2, Color.DarkDirt);
+      fb.fillRect(x + 9, 172, 2, 2, Color.DarkDirt);
+    }
+
+    // Brick border (top, bottom, left, right) cleanly framing the drifting clouds
+    for (let x = 0; x < ScreenWidth; x += 16) {
+      fb.drawBitmapSprite(BRICK_SPRITE, x, 0, 16, 16, 256);
+      fb.drawBitmapSprite(BRICK_SPRITE, x, 184, 16, 16, 256);
+    }
+    for (let y = 16; y < 184; y += 16) {
+      fb.drawBitmapSprite(BRICK_SPRITE, 0, y, 16, 16, 256);
+      fb.drawBitmapSprite(BRICK_SPRITE, 304, y, 16, 16, 256);
+    }
+
+    // Standing Mario (28, 136) and Goomba (276, 136)
+    drawMarioSprite(fb, 28, 136, DIR_RIGHT, 0, false, 0);
+    fb.drawBitmapSprite(
+      GOOMBA_WALK_FRAME,
+      276,
+      136,
+      16,
+      16,
+      Color.Trans,
+      ((this.animTick >> 4) & 1) === 1,
+    );
+
+    // 'SUPER MARIO' (8x16 BIOS scale 3, black shadow + LightRed)
+    drawBiosText(fb, 'SUPER MARIO', 31, 23, 3, Color.Black);
+    drawBiosText(fb, 'SUPER MARIO', 28, 20, 3, Color.LightRed);
+
+    // 'E N G I N E' centered y=70 scale 2 Yellow with 1px black shadow
+    drawBiosTextCentered(fb, 'E N G I N E', 71, 2, Color.Black);
+    drawBiosTextCentered(fb, 'E N G I N E', 70, 2, Color.Yellow);
+
+    // Menu box (90, 106, 140, 44) white outer / (92, 108, 136, 40) black inner
+    fb.fillRect(90, 106, 140, 44, Color.White);
+    fb.fillRect(92, 108, 136, 40, Color.Black);
+
+    drawBiosText(
+      fb,
+      'START GAME',
+      124,
+      111,
+      1,
+      this.titleSelection === 0 ? Color.Yellow : Color.White,
+    );
+    drawBiosText(
+      fb,
+      'EXIT',
+      124,
+      129,
+      1,
+      this.titleSelection === 1 ? Color.Yellow : Color.White,
+    );
+    drawBiosText(fb, '>', 102, this.titleSelection === 0 ? 111 : 129, 1, Color.Yellow);
+
+    // Credits line matching original start.asm
+    drawBiosTextCentered(fb, 'Group #001 | Ali Hassan, AbdurRehman', 161, 1, Color.White);
+  }
+
+  // -------------------------------------------------------------------------
+  // GAMEPLAY WORLD RENDERER (320x200 VGA MODE 13H + CLOUDS/HILLS/BUSHES/CASTLE)
+  // -------------------------------------------------------------------------
+
+  private renderGameplay(isDying: boolean): void {
+    const fb = this.fb;
+
+    // 1. Layered VGA Sky Bands (y = 24..146)
+    fb.fillRect(0, HudHeight, ScreenWidth, 30, Color.SkyTop);
+    fb.fillRect(0, HudHeight + 30, ScreenWidth, 62, Color.Sky);
+    fb.fillRect(0, 116, ScreenWidth, 30, Color.SkyHorizon);
+
+    // 2. Parallax Drifting Pixel-Art Clouds (0.25x scroll + slow wind drift)
+    const cloudOffset = Math.floor(this.cameraX * 0.25) + Math.floor(this.animTick * 0.15);
+    const cloudLoop = 512;
+    for (const cl of WORLD_CLOUDS) {
+      let sx = (((cl.x - cloudOffset) % cloudLoop) + cloudLoop) % cloudLoop - 40;
+      if (sx > ScreenWidth) continue;
+      if (cl.large) {
+        fb.drawBitmapSprite(CLOUD_LARGE_SPRITE, sx, cl.y, CLOUD_LARGE_W, CLOUD_LARGE_H, Color.Trans);
+      } else {
+        fb.drawBitmapSprite(CLOUD_SMALL_SPRITE, sx, cl.y, CLOUD_SMALL_W, CLOUD_SMALL_H, Color.Trans);
+      }
+      // If near right edge of loop, draw wrapped copy if visible
+      if (sx + cloudLoop < ScreenWidth) {
+        sx += cloudLoop;
+        if (cl.large) {
+          fb.drawBitmapSprite(CLOUD_LARGE_SPRITE, sx, cl.y, CLOUD_LARGE_W, CLOUD_LARGE_H, Color.Trans);
+        } else {
+          fb.drawBitmapSprite(CLOUD_SMALL_SPRITE, sx, cl.y, CLOUD_SMALL_W, CLOUD_SMALL_H, Color.Trans);
+        }
+      }
+    }
+
+    // 3. Parallax Pixel-Art Rolling Hills (0.4x scroll)
+    const hillOffset = Math.floor(this.cameraX * 0.4);
+    const hillLoop = 480;
+    for (const hill of WORLD_HILLS) {
+      const sx = (((hill.x - hillOffset) % hillLoop) + hillLoop) % hillLoop - 84;
+      if (sx + hill.w >= 0 && sx < ScreenWidth) {
+        this.drawPixelHill(sx, 146, hill.w, hill.h);
+      }
+      const wrapped = sx + hillLoop;
+      if (wrapped < ScreenWidth) {
+        this.drawPixelHill(wrapped, 146, hill.w, hill.h);
+      }
+    }
+
+    // 4. World-space Meadow Bushes (1:1 scroll on safe ground)
+    for (const bx of WORLD_BUSHES) {
+      const sx = bx - this.cameraX;
+      if (sx + BUSH_W < 0 || sx >= ScreenWidth) continue;
+      fb.drawBitmapSprite(BUSH_SPRITE, sx, 146 - BUSH_H, BUSH_W, BUSH_H, Color.Trans);
+    }
+
+    // 5. Pixel-Art Stone Castle past the flagpole (x = 928)
+    this.drawPixelCastle(928 - this.cameraX, 86);
+
+    // 6. Ground (Grass + Dark Grass Trim + Dirt + Scrolling Soil Speckles)
+    fb.fillRect(0, 146, ScreenWidth, 4, Color.Grass);
+    fb.fillRect(0, 150, ScreenWidth, 2, Color.GrassDark);
+    fb.fillRect(0, 152, ScreenWidth, ScreenHeight - 152, Color.Dirt);
+
+    // Deterministic scrolling dirt speckles so camera speed feels crisp
+    const startSpeck = Math.floor(this.cameraX / 16) * 16;
+    for (let wx = startSpeck; wx <= this.cameraX + ScreenWidth + 16; wx += 16) {
+      const sx = wx - this.cameraX;
+      fb.fillRect(sx + 3, 158, 3, 2, Color.DarkDirt);
+      fb.fillRect(sx + 10, 168, 2, 2, Color.DarkDirt);
+      fb.fillRect(sx + 5, 180, 3, 2, Color.DarkDirt);
+      fb.fillRect(sx + 12, 190, 2, 2, Color.DarkDirt);
+    }
+
+    // 7. Pit cutouts (matching SkyHorizon)
+    this.drawPit(Pit1X, Pit1Width);
+    this.drawPit(Pit2X, Pit2Width);
+    this.drawPit(Pit3X, Pit3Width);
+
+    // 8. Flagpole & Flag (Level 1-3)
+    const poleSX = FlagPoleX - this.cameraX;
+    if (poleSX >= -16 && poleSX < ScreenWidth + 16) {
+      // Flagpole mast (2px wide with highlight)
+      fb.fillRect(poleSX, FlagTopY, 2, FlagBaseY - FlagTopY, Color.White);
+      fb.fillRect(poleSX + 2, FlagTopY, 1, FlagBaseY - FlagTopY, Color.Grey);
+      // Golden finial ball
+      fb.fillRect(poleSX - 1, FlagTopY - 4, 4, 4, Color.Yellow);
+      // Triangular pixel flag
+      const fy = this.flagY;
+      for (let r = 0; r < 10; r++) {
+        const w = 12 - r;
+        fb.fillRect(poleSX - w, fy + r, w, 1, r < 2 || r > 7 ? Color.GrassDark : Color.Grass);
+      }
+      fb.drawBitmapSprite(STAIR_SPRITE, FlagBaseX - this.cameraX, FlagBaseY, 16, 16, 256);
+    }
+
+    // 9. Pipes
+    this.drawPipe(Pipe1X, Pipe1Y, false);
+    this.drawPipe(Pipe2X, Pipe2Y, true);
+
+    // 10. Stairs (Level 1-3)
+    this.drawStairColumn(Stair1X, Stair1Y);
+    this.drawStairColumn(Stair2X, Stair2Y);
+    this.drawStairColumn(Stair3X, Stair3Y);
+    this.drawStairColumn(Stair4X, Stair4Y);
+
+    // 11. Mushroom (behind blocks when rising from block, in front once free)
+    if (this.shroomActive === 1) {
+      this.drawWorldSprite(SHROOM_SPRITE, this.shroomX, this.shroomY, 16, 16, Color.Trans);
+    }
+
+    // 12. Blocks & Bricks (with shimmer & bump hop)
+    const qFrame = BLOCK_QUESTION_FRAMES[(this.animTick >> 3) & 3];
+    this.drawQuestionBlock('block1', Block1X, Block1Y, this.block1Hit, qFrame);
+    this.drawQuestionBlock('block2', Block2X, Block2Y, this.block2Hit, qFrame);
+    this.drawQuestionBlock('block3', Block3X, Block3Y, this.block3Hit, qFrame);
+    this.drawQuestionBlock('block4', Block4X, Block4Y, this.block4Hit, qFrame);
+
+    if (!this.brick1Hit) this.drawBrickTile('brick1', Brick1X, Brick1Y);
+    if (!this.brick2Hit) this.drawBrickTile('brick2', Brick2X, Brick2Y);
+    if (!this.brick3Hit) this.drawBrickTile('brick3', Brick3X, Brick3Y);
+
+    if (!this.islandBrick1Hit) this.drawBrickTile('islandBrick1', IslandBrick1X, IslandFloatY);
+    this.drawQuestionBlock('islandBlock', IslandBlock1X, IslandFloatY, this.islandBlockHit, qFrame);
+    if (!this.islandBrick2Hit) this.drawBrickTile('islandBrick2', IslandBrick2X, IslandFloatY);
+
+    if (!this.rowB1Hit) this.drawBrickTile('rowB1', RowB1X, RowY);
+    if (!this.rowB2Hit) this.drawBrickTile('rowB2', RowB2X, RowY);
+    this.drawQuestionBlock('rowL', RowLX, RowY, this.rowLHit, qFrame);
+    if (!this.rowB3Hit) this.drawBrickTile('rowB3', RowB3X, RowY);
+    if (!this.rowB4Hit) this.drawBrickTile('rowB4', RowB4X, RowY);
+
+    if (this.shroomActive === 2) {
+      this.drawWorldSprite(SHROOM_SPRITE, this.shroomX, this.shroomY, 16, 16, Color.Trans);
+    }
+
+    // 13. Spinning Pixel Coins (Static + Block Popped)
+    const coinFrame = COIN_ANIM_FRAMES[(this.animTick >> 2) & 3];
+    for (let i = 0; i < STATIC_COINS.length; i++) {
+      if (this.coin2Got[i]) continue;
+      const [cx, cy] = STATIC_COINS[i];
+      this.drawWorldSprite(coinFrame, cx, cy, 16, 16, Color.Trans);
+    }
+    for (const c of this.blockCoins) {
+      if (!c.active) continue;
+      this.drawWorldSprite(coinFrame, c.x, c.y, 16, 16, Color.Trans);
+    }
+
+    // 14. Goombas (alternating horizontal flip waddle)
+    const goombaFlip = ((this.animTick >> 3) & 1) === 1;
+    for (const g of this.goombas) {
+      if (g.active === 0) continue;
+      const spr = g.active === 2 ? GOOMBA_SQUISHED_FRAME : GOOMBA_WALK_FRAME;
+      this.drawWorldSprite(spr, g.x, g.y, 16, 16, Color.Trans, g.active === 1 && goombaFlip);
+    }
+
+    // 15. Koopas
+    for (const k of this.koopas) {
+      if (k.active === 0) continue;
+      const spr = k.active === 1 ? KOOPA_WALK_SPRITE : KOOPA_SHELL_SPRITE;
+      this.drawWorldSprite(spr, k.x, k.y, 16, 16, Color.Trans, k.active === 1 && k.dir === 0);
+    }
+
+    // 16. Mario (exact original 2-frame stand/walk animation & winning sequence stride)
+    if (this.winPhase !== 3) {
+      const mSX = this.marioX - this.cameraX;
+      const mSY = isDying ? this.deathY : this.marioY;
+      let frame = 0;
+      if (isDying || this.winPhase === 1) {
+        frame = 0;
+      } else if (this.winPhase === 2) {
+        frame = (Math.floor(this.marioWalkTick / 3) & 1) === 1 ? 1 : 0;
+      } else if (this.isJumping) {
+        frame = 1;
+      } else if (Math.abs(this.velX) > 0) {
+        frame = (Math.floor(this.marioWalkTick / 3) & 1) === 1 ? 1 : 0;
+      }
+      drawMarioSprite(
+        fb,
+        mSX,
+        mSY,
+        this.marioDir,
+        frame,
+        this.isSuperMario,
+        isDying ? 0 : this.invincTimer,
+      );
+    }
+
+    // 17. Pixel Particles (Brick debris, dust puffs, sparkles)
+    for (const p of this.particles) {
+      const sx = Math.trunc(p.x) - this.cameraX;
+      const sy = Math.trunc(p.y);
+      if (sx + p.size < 0 || sx >= ScreenWidth || sy < HudHeight || sy >= ScreenHeight) continue;
+      fb.fillRect(sx, sy, p.size, p.size, p.color);
+    }
+
+    // 18. Score Popups (3x5 pixel font with 1px black shadow)
+    for (const p of this.popups) {
+      if (p.frames === 0) continue;
+      const sx = p.x - this.cameraX;
+      if (sx < -24 || sx >= ScreenWidth) continue;
+      drawDecimalSmall(fb, p.value, sx + 1, p.y + 1, Color.Black);
+      drawDecimalSmall(fb, p.value, sx, p.y, Color.White);
+    }
+
+    // 19. Classic Top HUD Bar (y = 0..24)
+    this.renderHud();
+  }
+
+  private drawPixelHill(x: number, baseY: number, width: number, height: number): void {
+    const fb = this.fb;
+    const halfW = width >> 1;
+    for (let row = 0; row < height; row++) {
+      const y = baseY - 1 - row;
+      if (y < HudHeight) break;
+      const inset = Math.floor((row * halfW) / height);
+      const x0 = x + inset;
+      const w = width - inset * 2;
+      if (w <= 2) {
+        fb.fillRect(x0, y, Math.max(1, w), 1, Color.HillDark);
+        continue;
+      }
+      fb.putPixel(x0, y, Color.HillDark);
+      fb.putPixel(x0 + w - 1, y, Color.HillDark);
+      fb.fillRect(x0 + 1, y, w - 2, 1, row === height - 1 ? Color.HillDark : Color.HillMid);
+      // Subtle top-left sunlight edge
+      if (w > 6 && row < height - 1) {
+        fb.fillRect(x0 + 1, y, Math.min(3, w - 4), 1, Color.HillLight);
+      }
+    }
+    // Classic pixel-art decorative hill spots
+    const cx = x + halfW;
+    if (height >= 20) {
+      fb.fillRect(cx - 6, baseY - 12, 2, 3, Color.HillDark);
+      fb.fillRect(cx + 4, baseY - 15, 2, 3, Color.HillDark);
+      fb.fillRect(cx + 1, baseY - 7, 2, 3, Color.HillDark);
+    } else {
+      fb.fillRect(cx - 2, baseY - 9, 2, 3, Color.HillDark);
+    }
+  }
+
+  private drawPixelCastle(sx: number, topY: number): void {
+    if (sx + 48 < 0 || sx >= ScreenWidth) return;
+    const fb = this.fb;
+
+    // Upper tower (centered)
+    const tx = sx + 10;
+    const ty = topY;
+    // Tower battlements
+    for (let i = 0; i < 4; i++) {
+      fb.fillRect(tx + i * 7, ty, 4, 4, Color.CastleLight);
+    }
+    fb.fillRect(tx, ty + 4, 25, 18, Color.CastleLight);
+    // Tower brick mortar lines
+    for (let r = ty + 8; r < ty + 22; r += 4) {
+      fb.fillRect(tx, r, 25, 1, Color.CastleDark);
+    }
+    // Tower windows
+    fb.fillRect(tx + 5, ty + 8, 4, 6, Color.Black);
+    fb.fillRect(tx + 16, ty + 8, 4, 6, Color.Black);
+
+    // Lower keep body (45px wide, y = topY + 22 .. 146)
+    const ky = topY + 22;
+    const kh = 146 - ky;
+    // Lower battlements
+    for (let i = 0; i < 6; i++) {
+      fb.fillRect(sx + i * 8, ky - 4, 5, 4, Color.CastleLight);
+    }
+    fb.fillRect(sx, ky, 45, kh, Color.CastleLight);
+
+    // Stone brick pattern
+    for (let r = ky; r < 146; r += 5) {
+      fb.fillRect(sx, r, 45, 1, Color.CastleDark);
+      const stagger = ((r - ky) / 5) % 2 === 0 ? 0 : 4;
+      for (let c = sx + stagger; c < sx + 45; c += 9) {
+        fb.fillRect(c, r, 1, 5, Color.CastleDark);
+      }
+    }
+
+    // Arched black doorway (Mario walks right into it!)
+    fb.fillRect(sx + 17, 124, 11, 22, Color.Black);
+    fb.fillRect(sx + 19, 121, 7, 3, Color.Black);
+    fb.fillRect(sx + 21, 120, 3, 1, Color.Black);
+  }
+
+  private drawPit(pitX: number, pitW: number): void {
+    const sx = pitX - this.cameraX;
+    if (sx + pitW < 0 || sx >= ScreenWidth) return;
+    this.fb.fillRect(sx, 146, pitW, ScreenHeight - 146, Color.SkyHorizon);
+  }
+
+  private drawPipe(px: number, py: number, tall: boolean): void {
+    const sx = px - this.cameraX;
+    if (sx + PipeSize < 0 || sx >= ScreenWidth) return;
+    this.fb.drawBitmapSprite(PIPE_SPRITE, sx, py, PipeSize, PipeSize, Color.Trans);
+    if (tall) {
+      this.fb.drawBitmapSprite(PIPE_NECK_SPRITE, sx, py + 32, PipeSize, 16, Color.Trans);
+    }
+  }
+
+  private drawStairColumn(sxWorld: number, topY: number): void {
+    const sx = sxWorld - this.cameraX;
+    if (sx + 16 < 0 || sx >= ScreenWidth) return;
+    for (let y = topY; y < 146; y += 16) {
+      this.fb.drawBitmapSprite(STAIR_SPRITE, sx, y, 16, 16, 256);
+    }
+  }
+
+  private drawQuestionBlock(
+    key: string,
+    wx: number,
+    wy: number,
+    hit: boolean,
+    qFrame: Uint8Array,
+  ): void {
+    const sx = wx - this.cameraX;
+    if (sx + 16 < 0 || sx >= ScreenWidth) return;
+    const bump = this.getBlockBumpOffset(key);
+    this.fb.drawBitmapSprite(hit ? BLOCK_USED_SPRITE : qFrame, sx, wy + bump, 16, 16, 256);
+  }
+
+  private drawBrickTile(key: string, wx: number, wy: number): void {
+    const sx = wx - this.cameraX;
+    if (sx + 16 < 0 || sx >= ScreenWidth) return;
+    const bump = this.getBlockBumpOffset(key);
+    this.fb.drawBitmapSprite(BRICK_SPRITE, sx, wy + bump, 16, 16, 256);
+  }
+
+  private drawWorldSprite(
+    sprite: Uint8Array,
+    wx: number,
+    wy: number,
+    w: number,
+    h: number,
+    trans: number,
+    flipX = false,
+  ): void {
+    const sx = wx - this.cameraX;
+    if (sx + w < 0 || sx >= ScreenWidth) return;
+    this.fb.drawBitmapSprite(sprite, sx, wy, w, h, trans, flipX);
+  }
+
+  // -------------------------------------------------------------------------
+  // ORIGINAL HUD BAR (source/ui/Hud.asm)
+  // -------------------------------------------------------------------------
+
+  private renderHud(): void {
+    const fb = this.fb;
+    fb.fillRect(0, 0, ScreenWidth, HudHeight, Color.Black);
+
+    // Exact original 6-column Hud.asm layout across 320x24 black bar
+    drawText3x5(fb, 'SCORE', 8, 4, 1, Color.White);
+    drawText3x5(fb, String(this.score).padStart(6, '0'), 8, 13, 1, Color.White);
+
+    drawText3x5(fb, 'COINS', 74, 4, 1, Color.White);
+    drawText3x5(fb, `X${String(this.coins).padStart(2, '0')}`, 78, 13, 1, Color.Yellow);
+
+    drawText3x5(fb, 'WORLD', 128, 4, 1, Color.White);
+    drawText3x5(fb, '1-1', 132, 13, 1, Color.White);
+
+    drawText3x5(fb, 'TIME', 180, 4, 1, Color.White);
+    drawText3x5(
+      fb,
+      String(this.timeLeft).padStart(3, '0'),
+      182,
+      13,
+      1,
+      this.timeLeft <= 60 ? Color.LightRed : Color.White,
+    );
+
+    drawText3x5(fb, 'LIVES', 224, 4, 1, Color.White);
+    drawText3x5(fb, `X${this.lives}`, 230, 13, 1, Color.White);
+
+    drawText3x5(fb, 'HEALTH', 272, 4, 1, Color.White);
+    drawHeart(fb, 276, 12, Color.LightRed);
+    drawHeart(fb, 289, 12, this.isSuperMario ? Color.LightRed : Color.Grey);
+  }
+
+  private drawMenuArrow(x: number, y: number, color: number): void {
+    const fb = this.fb;
+    fb.fillRect(x, y, 1, 5, color);
+    fb.fillRect(x + 1, y + 1, 1, 3, color);
+    fb.fillRect(x + 2, y + 2, 1, 1, color);
+  }
+
+  // -------------------------------------------------------------------------
+  // ORIGINAL OVERLAY & TRANSITION SCREENS (pause.asm, life.asm, comple.asm, over.asm)
+  // -------------------------------------------------------------------------
+
+  private renderPauseOverlay(): void {
+    const fb = this.fb;
+    fb.fillRect(74, 52, 172, 96, Color.Black);
+    fb.drawFrame(74, 52, 172, 96, Color.White);
+
+    drawText3x5Center(fb, 'PAUSED', 61, 2, Color.Yellow);
+    fb.fillRect(86, 76, 148, 1, Color.Grey);
+
+    const items = ['RESUME', 'RESTART', 'TITLE SCREEN'];
+    for (let i = 0; i < items.length; i++) {
+      const y = 86 + i * 14;
+      const selected = i === this.pauseSelection;
+      if (selected) {
+        this.drawMenuArrow(104, y, Color.Yellow);
+      }
+      drawText3x5(fb, items[i], 114, y, 1, selected ? Color.Yellow : Color.White);
+    }
+
+    drawText3x5Center(fb, 'P:RESUME   R:RESTART', 135, 1, Color.Grey);
+  }
+
+  private renderLifeLostScreen(): void {
+    const fb = this.fb;
+    fb.clear(Color.Black);
+    drawText3x5Center(fb, 'WORLD 1-1', 52, 2, Color.White);
+    drawLifeMario(fb, 118, 84, 2);
+    drawText3x5(fb, `X ${this.lives}`, 158, 96, 2, Color.White);
+  }
+
+  private renderCompleteScreen(): void {
+    const fb = this.fb;
+    fb.clear(Color.Black);
+    fb.drawFrame(24, 18, 272, 164, Color.White);
+    fb.drawFrame(28, 22, 264, 156, Color.Yellow);
+
+    drawText3x5Center(fb, 'LEVEL COMPLETE!', 34, 2, Color.Yellow);
+    drawText3x5Center(fb, 'WORLD 1-1', 52, 1, Color.White);
+    fb.fillRect(48, 63, 224, 1, Color.Grey);
+
+    drawText3x5(fb, `SCORE:       ${String(this.lcPreScore).padStart(6, '0')}`, 72, 74, 1, Color.White);
+    drawText3x5(
+      fb,
+      `TIME BONUS:  ${String(this.lcSeconds).padStart(3, '0')} * 50 = ${this.lcBonus}`,
+      72,
+      88,
+      1,
+      Color.CoinGold,
+    );
+    drawText3x5(fb, `TOTAL SCORE: ${String(this.score).padStart(6, '0')}`, 72, 104, 1, Color.Yellow);
+    drawText3x5(fb, `COINS:       ${String(this.coins).padStart(2, '0')}`, 72, 118, 1, Color.White);
+
+    fb.fillRect(48, 132, 224, 1, Color.Grey);
+    drawText3x5Center(fb, 'PRESS ENTER TO PLAY AGAIN', 142, 1, Color.Grass);
+    drawText3x5Center(fb, 'PRESS ESC FOR TITLE', 156, 1, Color.White);
+  }
+
+  private renderGameOverScreen(): void {
+    const fb = this.fb;
+    fb.clear(Color.Black);
+    fb.drawFrame(28, 24, 264, 152, Color.LightRed);
+
+    drawText3x5Center(fb, 'GAME OVER', 54, 3, Color.LightRed);
+    fb.fillRect(60, 78, 200, 1, Color.Grey);
+
+    drawText3x5Center(fb, `FINAL SCORE: ${String(this.score).padStart(6, '0')}`, 92, 1, Color.White);
+    drawText3x5Center(fb, `COINS: ${String(this.coins).padStart(2, '0')}`, 106, 1, Color.Yellow);
+
+    drawText3x5Center(fb, 'PRESS ENTER TO RETRY', 132, 1, Color.White);
+    drawText3x5Center(fb, 'PRESS ESC FOR TITLE', 146, 1, Color.Grey);
+  }
+
+  private renderExitScreen(): void {
+    const fb = this.fb;
+    fb.clear(Color.Black);
+    drawText3x5(fb, 'C: MARIO.COM', 24, 34, 1, Color.Grey);
+    drawText3x5Center(fb, 'THANKS FOR PLAYING!', 82, 2, Color.Yellow);
+    drawText3x5Center(fb, 'PRESS ENTER TO LAUNCH AGAIN', 118, 1, Color.White);
   }
 }
